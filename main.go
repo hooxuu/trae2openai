@@ -129,14 +129,14 @@ const (
 	refreshMargin = 5 * time.Minute // refresh this long before expiry
 	minTokenTTL   = 30 * time.Second
 
-	// defaultClientVersionCode is the constant the official client ships today,
-	// read straight out of the traecli string table ("X-App-Id" then
-	// "20260206" then "99.99.99"). It is a protocol generation marker, not a
-	// build date: traecli 0.120.52 (built 2026-08-12) still sends it, and the
-	// backend refuses anything older. Never invent a value here - a version the
-	// official client never released is exactly the kind of signal that makes
-	// traffic look synthetic.
-	defaultClientVersionCode = "20260206"
+	// defaultClientVersionCode is the catalog/chat protocol generation the
+	// current official client ships. traecli 0.219.0 (2026-12 build, Rust
+	// rewrite) sends "20260908"; the backend trims the catalog by this value,
+	// so an older code silently hides newer models (20260206 -> 13 models,
+	// 20260908 -> 19). It is a protocol generation marker, not a build date:
+	// never invent a value here - a version the official client never released
+	// is exactly the kind of signal that makes traffic look synthetic.
+	defaultClientVersionCode = "20260908"
 
 	// clientVersionFallback is a synthetic value, used only when the operator
 	// opts in with TRAE_ALLOW_VERSION_FALLBACK=1 after the backend moved its
@@ -354,12 +354,81 @@ func truncate(s string, n int) string {
 // Model registry (from /api/ide/v1/cli/get_config_list)
 // ---------------------------------------------------------------------------
 
+// ModelInfo is one callable model. A catalog entry may expose the same model at
+// two tiers: the default "__dev" variant and a Max Mode "__max" variant with a
+// much larger context/output budget.
+
 type ModelInfo struct {
-	ConfigName  string // exposed OpenAI model id, e.g. "qwen3.8-max"
-	ModelName   string // wire model_name, e.g. "qwen3.8-max__dev"
-	DisplayName string
-	MaxTokens   int
-	Multimodal  bool
+	ConfigName      string // exposed OpenAI model id, e.g. "qwen3.8-max"
+	ModelName       string // wire model_name of the default tier, e.g. "qwen3.8-max__dev"
+	MaxModelName    string // wire model_name of the Max Mode tier, "" when absent
+	DisplayName     string
+	MaxTokens       int
+	PromptMaxTokens int
+	ContextWindow   int
+	MaxTurn         int
+	Multimodal      bool
+	MaxMode         bool
+	Capability      string // display_config.model_capability
+}
+
+// modelsPath is the catalog endpoint the current official client calls
+// (traecli 0.219.0; verified by capturing its request with TRAECLI_HOST
+// pointing at a local listener). The pre-0.2xx client used
+// /api/ide/v1/cli/get_config_list - that endpoint still answers, but this is
+// what the client actually sends today.
+const modelsPath = "/api/ide/v1/batch_get_detail_param"
+
+// modelsRequestBody mirrors the body the official client sends for the chat
+// catalog: the functions it wants, the agent/mode/access profile, and the
+// currently selected model (none).
+const modelsRequestBody = `{"functions":["chat"],"agent_type":"chat",` +
+	`"current_config_info":{"config_name":"","is_custom_model":false},` +
+	`"mode_type":0,"access_type":4,"ab_force_vids":"",` +
+	`"ab_autotest_advanced_mode":0,"show_custom_model":true}`
+
+// catalogDetail is one entry of model_detail_list: the same model at a
+// different context/output tier.
+
+// catalogEntry is one model in the catalog. is_invisible_to_user moved from
+// display_config to the entry itself in the newer catalog, so both are read.
+
+type catalogDetail struct {
+	ModelName       string `json:"model_name"`
+	MaxTokens       int    `json:"max_tokens"`
+	PromptMaxTokens int    `json:"prompt_max_tokens"`
+	MaxTurn         int    `json:"max_turn"`
+}
+
+type catalogEntry struct {
+	ConfigName    string           `json:"config_name"`
+	ConfigSwitch  bool             `json:"config_switch"`
+	Usage         string           `json:"usage"`
+	Invisible     *bool            `json:"is_invisible_to_user"`
+	ContextWindow map[string]int64 `json:"context_window_tokens"`
+	DisplayConfig struct {
+		DisplayName     string `json:"display_name"`
+		ModelCapability string `json:"model_capability"`
+		Multimodal      *bool  `json:"multimodal"`
+		MaxMode         *bool  `json:"max_mode"`
+		IsCustomModel   *bool  `json:"is_custom_model"`
+		Invisible       *bool  `json:"is_invisible_to_user"`
+	} `json:"display_config"`
+	ModelDetailList []catalogDetail `json:"model_detail_list"`
+}
+
+// catalogResponse covers both catalog shapes: function_configs[].config_info_list
+// (current client) and the legacy flat config_info_list.
+
+type catalogResponse struct {
+	Code                    *int           `json:"code"`
+	Message                 string         `json:"message"`
+	AllowTenantUserAddModel bool           `json:"allow_tenant_user_add_model"`
+	ConfigInfoList          []catalogEntry `json:"config_info_list"`
+	FunctionConfigs         []struct {
+		Function       string         `json:"function"`
+		ConfigInfoList []catalogEntry `json:"config_info_list"`
+	} `json:"function_configs"`
 }
 
 type ModelRegistry struct {
@@ -414,9 +483,14 @@ func (mr *ModelRegistry) fetchWith(ctx context.Context, versionCode string) erro
 		return err
 	}
 	req, _ := http.NewRequestWithContext(ctx, "POST",
-		mr.host+"/api/ide/v1/cli/get_config_list",
-		strings.NewReader(`{"function":"chat"}`))
-	setIDEHeaders(req, token, versionCode)
+		mr.host+modelsPath, strings.NewReader(modelsRequestBody))
+	// Headers the official client sends for this call. It deliberately does not
+	// send X-IDE-Function / X-IDE-Version here - only the catalog generation.
+	req.Header.Set("Authorization", "Cloud-IDE-JWT "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("X-App-Id", appID)
+	req.Header.Set("X-IDE-Version-Code", versionCode)
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -428,48 +502,88 @@ func (mr *ModelRegistry) fetchWith(ctx context.Context, versionCode string) erro
 		return fmt.Errorf("http %d: %s", resp.StatusCode, truncate(string(raw), 200))
 	}
 
-	var list struct {
-		ConfigInfoList []struct {
-			ConfigName    string `json:"config_name"`
-			ConfigSwitch  bool   `json:"config_switch"`
-			DisplayConfig struct {
-				DisplayName string `json:"display_name"`
-				Multimodal  bool   `json:"multimodal"`
-			} `json:"display_config"`
-			ModelDetailList []struct {
-				ModelName string `json:"model_name"`
-				MaxTokens int    `json:"max_tokens"`
-			} `json:"model_detail_list"`
-		} `json:"config_info_list"`
+	var cat catalogResponse
+	if err := json.Unmarshal(raw, &cat); err != nil {
+		return fmt.Errorf("parse catalog: %w (body: %s)", err, truncate(string(raw), 200))
 	}
-	if err := json.Unmarshal(raw, &list); err != nil {
-		return fmt.Errorf("parse config list: %w (body: %s)", err, truncate(string(raw), 200))
+	if cat.Code != nil && *cat.Code != 0 {
+		return fmt.Errorf("catalog code=%d: %s", *cat.Code, truncate(cat.Message, 200))
+	}
+
+	entries := cat.ConfigInfoList
+	for _, fc := range cat.FunctionConfigs {
+		if len(fc.ConfigInfoList) > 0 {
+			entries = fc.ConfigInfoList
+			break
+		}
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("catalog empty (body: %s)", truncate(string(raw), 200))
 	}
 
 	models := map[string]ModelInfo{}
-	for _, c := range list.ConfigInfoList {
-		if !c.ConfigSwitch || c.ConfigName == "custom_model_placeholder" || c.ConfigName == "summary" {
+	skipped := 0
+	for _, c := range entries {
+		// summary / custom-model placeholders are not chat models; config_switch
+		// false means the tenant has not enabled the model for the CLI.
+		if !c.ConfigSwitch || c.Usage == "summary" || c.Usage == "custom_model" ||
+			c.ConfigName == "summary" || c.ConfigName == "custom_model_placeholder" {
 			continue
 		}
-		// A catalog entry with no model_detail_list has no wire model_name, and
-		// the backend answers code 4023 "the model is unknown" for whatever we
-		// would send instead. These entries carry display_config.is_invisible_to_user
-		// and the official CLI does not surface them either, so never advertise a
-		// model we cannot actually call.
-		if len(c.ModelDetailList) == 0 || c.ModelDetailList[0].ModelName == "" {
+
+		var def, mx *catalogDetail
+		for i := range c.ModelDetailList {
+			d := &c.ModelDetailList[i]
+			if d.ModelName == "" {
+				continue
+			}
+			if def == nil {
+				def = d
+			} else if mx == nil {
+				mx = d
+			}
+		}
+		if def == nil {
+			// No wire model_name: the backend answers code 4023 "the model is
+			// unknown" for anything we would send instead, and the official CLI
+			// does not offer these either. Never advertise an uncallable model.
+			skipped++
 			log.Printf("[models] skip %q: no wire model_name (model_detail_list empty)", c.ConfigName)
 			continue
 		}
-		models[c.ConfigName] = ModelInfo{
-			ConfigName:  c.ConfigName,
-			ModelName:   c.ModelDetailList[0].ModelName,
-			DisplayName: c.DisplayConfig.DisplayName,
-			MaxTokens:   c.ModelDetailList[0].MaxTokens,
-			Multimodal:  c.DisplayConfig.Multimodal,
+
+		b := func(p *bool) bool { return p != nil && *p }
+		info := ModelInfo{
+			ConfigName:      c.ConfigName,
+			ModelName:       def.ModelName,
+			DisplayName:     c.DisplayConfig.DisplayName,
+			MaxTokens:       def.MaxTokens,
+			PromptMaxTokens: def.PromptMaxTokens,
+			MaxTurn:         def.MaxTurn,
+			Multimodal:      b(c.DisplayConfig.Multimodal),
+			MaxMode:         b(c.DisplayConfig.MaxMode),
+			Capability:      c.DisplayConfig.ModelCapability,
+			ContextWindow:   int(c.ContextWindow["dev"]),
 		}
+		if info.DisplayName == "" {
+			info.DisplayName = c.ConfigName
+		}
+		if info.ContextWindow == 0 {
+			info.ContextWindow = int(c.ContextWindow["max"])
+		}
+		if info.ContextWindow == 0 {
+			info.ContextWindow = def.PromptMaxTokens
+		}
+		if mx != nil {
+			info.MaxModelName = mx.ModelName
+		}
+		models[c.ConfigName] = info
 	}
 	if len(models) == 0 {
-		return fmt.Errorf("config list empty (body: %s)", truncate(string(raw), 200))
+		return fmt.Errorf("catalog produced no usable model (body: %s)", truncate(string(raw), 200))
+	}
+	if skipped > 0 {
+		log.Printf("[models] %d catalog entries skipped (no callable wire model_name)", skipped)
 	}
 
 	mr.mu.Lock()
@@ -485,9 +599,14 @@ func (mr *ModelRegistry) Lookup(name string) (ModelInfo, bool) {
 	defer mr.mu.RUnlock()
 	info, ok := mr.models[name]
 	if !ok {
-		// allow sending the wire name directly (e.g. "qwen3.8-max__dev")
+		// Allow the wire name directly (e.g. "qwen3.8-max__dev") and the Max Mode
+		// wire name (e.g. "glm-5.3__max"), so a caller can pin a specific tier.
 		for _, m := range mr.models {
 			if m.ModelName == name {
+				return m, true
+			}
+			if m.MaxModelName != "" && m.MaxModelName == name {
+				m.ModelName = m.MaxModelName
 				return m, true
 			}
 		}
@@ -591,12 +710,24 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	data := make([]map[string]any, 0, len(list))
 	for _, m := range list {
-		data = append(data, map[string]any{
+		item := map[string]any{
 			"id":       m.ConfigName,
 			"object":   "model",
 			"created":  0,
 			"owned_by": "trae",
-		})
+		}
+		// Extra, non-standard fields: harmless for OpenAI clients that ignore
+		// unknown keys, and they describe what the model actually is.
+		if m.DisplayName != "" {
+			item["display_name"] = m.DisplayName
+		}
+		if m.ContextWindow > 0 {
+			item["context_window"] = m.ContextWindow
+		}
+		if m.MaxMode {
+			item["max_mode"] = true
+		}
+		data = append(data, item)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
