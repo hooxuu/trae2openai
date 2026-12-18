@@ -5,9 +5,21 @@
 支持：
 
 - `GET /v1/models`
-- `POST /v1/chat/completions`
-- 流式响应、工具调用与 Token 自动续期
-- API Key 鉴权
+- `POST /v1/chat/completions`（流式、工具调用、`reasoning_effort`）
+- 额度查询（OpenAI billing 接口）：`GET /v1/dashboard/billing/subscription`、`GET /v1/dashboard/billing/usage`、`GET /v1/dashboard/billing/credit_grants`
+- Token 自动续期、API Key 鉴权
+
+### 额度查询
+
+企业版席位的额度只在企业控制台，需要控制台账号（邮箱+密码）：
+
+```bash
+TRAE_CONSOLE_EMAIL=you@company.com \
+TRAE_CONSOLE_PASSWORD='...' \
+go run .
+```
+
+不设时只能拿到个人免费包的额度（接口会在 `trae.note` 里提醒）。`?refresh=1` 强制刷新（默认缓存 60 秒）。
 
 ## 快速开始
 

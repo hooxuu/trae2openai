@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -369,7 +370,8 @@ type ModelInfo struct {
 	MaxTurn         int
 	Multimodal      bool
 	MaxMode         bool
-	Capability      string // display_config.model_capability
+	Capability      string   // display_config.model_capability
+	Efforts         []string // reasoning_effort_config.options (e.g. light, high, extra_high)
 }
 
 // modelsPath is the catalog endpoint the current official client calls
@@ -414,6 +416,11 @@ type catalogEntry struct {
 		IsCustomModel   *bool  `json:"is_custom_model"`
 		Invisible       *bool  `json:"is_invisible_to_user"`
 	} `json:"display_config"`
+	ReasoningEffortConfig *struct {
+		DefaultLevel    string   `json:"default_level"`
+		Options         []string `json:"options"`
+		SupportThinking *bool    `json:"support_thinking"`
+	} `json:"reasoning_effort_config"`
 	ModelDetailList []catalogDetail `json:"model_detail_list"`
 }
 
@@ -565,6 +572,9 @@ func (mr *ModelRegistry) fetchWith(ctx context.Context, versionCode string) erro
 			Capability:      c.DisplayConfig.ModelCapability,
 			ContextWindow:   int(c.ContextWindow["dev"]),
 		}
+		if c.ReasoningEffortConfig != nil {
+			info.Efforts = c.ReasoningEffortConfig.Options
+		}
 		if info.DisplayName == "" {
 			info.DisplayName = c.ConfigName
 		}
@@ -594,24 +604,45 @@ func (mr *ModelRegistry) fetchWith(ctx context.Context, versionCode string) erro
 	return nil
 }
 
+// Lookup resolves the model id a client sent. It accepts, in order:
+//
+//  1. the catalog config_name ("kimi-k3.1-pro-highspeed")
+//  2. the wire model_name ("kimi-k3.1-pro-highspeed__dev") or the Max Mode wire
+//     name ("glm-5.3__max", which pins that tier)
+//  3. the same two, with a "provider/" prefix stripped - clients that are
+//     configured with a named provider send "trae/<model>" (pi, LiteLLM,
+//     OpenRouter all do this). Without this they get a 404, which streaming
+//     clients render as "no output" instead of an error.
 func (mr *ModelRegistry) Lookup(name string) (ModelInfo, bool) {
 	mr.mu.RLock()
 	defer mr.mu.RUnlock()
-	info, ok := mr.models[name]
-	if !ok {
-		// Allow the wire name directly (e.g. "qwen3.8-max__dev") and the Max Mode
-		// wire name (e.g. "glm-5.3__max"), so a caller can pin a specific tier.
-		for _, m := range mr.models {
-			if m.ModelName == name {
-				return m, true
-			}
-			if m.MaxModelName != "" && m.MaxModelName == name {
-				m.ModelName = m.MaxModelName
-				return m, true
-			}
+
+	if info, ok := mr.lookupLocked(name); ok {
+		return info, true
+	}
+	// Strip a provider prefix ("trae/kimi-k3.1-pro-highspeed"). Only the last
+	// segment is tried, and only against exact catalog ids, so this cannot
+	// resolve something the catalog does not contain.
+	if i := strings.LastIndex(name, "/"); i >= 0 && i+1 < len(name) {
+		return mr.lookupLocked(name[i+1:])
+	}
+	return ModelInfo{}, false
+}
+
+func (mr *ModelRegistry) lookupLocked(name string) (ModelInfo, bool) {
+	if info, ok := mr.models[name]; ok {
+		return info, true
+	}
+	for _, m := range mr.models {
+		if m.ModelName == name {
+			return m, true
+		}
+		if m.MaxModelName != "" && m.MaxModelName == name {
+			m.ModelName = m.MaxModelName
+			return m, true
 		}
 	}
-	return info, ok
+	return ModelInfo{}, false
 }
 
 func (mr *ModelRegistry) List() []ModelInfo {
@@ -646,6 +677,7 @@ type Server struct {
 	cfg      Config
 	tm       *TokenManager
 	registry *ModelRegistry
+	quota    *QuotaService
 }
 
 func (s *Server) routes() http.Handler {
@@ -654,6 +686,17 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /models", s.handleModels)
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
 	mux.HandleFunc("POST /chat/completions", s.handleChat)
+	// OpenAI-compatible billing/quota endpoints. Clients call them either
+	// under /v1 or at the root; both are served.
+	for _, p := range []string{"/v1/dashboard/billing/subscription", "/dashboard/billing/subscription"} {
+		mux.HandleFunc("GET "+p, s.handleBillingSubscription)
+	}
+	for _, p := range []string{"/v1/dashboard/billing/usage", "/dashboard/billing/usage"} {
+		mux.HandleFunc("GET "+p, s.handleBillingUsage)
+	}
+	for _, p := range []string{"/v1/dashboard/billing/credit_grants", "/dashboard/billing/credit_grants"} {
+		mux.HandleFunc("GET "+p, s.handleBillingCreditGrants)
+	}
 	// healthz stays public (no auth) for container/load-balancer probes.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))
@@ -744,16 +787,17 @@ type OAIMessage struct {
 }
 
 type OAIRequest struct {
-	Model       string          `json:"model"`
-	Messages    []OAIMessage    `json:"messages"`
-	Stream      bool            `json:"stream"`
-	Tools       json.RawMessage `json:"tools,omitempty"`
-	ToolChoice  json.RawMessage `json:"tool_choice,omitempty"`
-	Temperature *float64        `json:"temperature,omitempty"`
-	TopP        *float64        `json:"top_p,omitempty"`
-	MaxTokens   *int            `json:"max_tokens,omitempty"`
-	User        string          `json:"user,omitempty"`
-	StreamOpts  *struct {
+	Model           string          `json:"model"`
+	Messages        []OAIMessage    `json:"messages"`
+	Stream          bool            `json:"stream"`
+	Tools           json.RawMessage `json:"tools,omitempty"`
+	ToolChoice      json.RawMessage `json:"tool_choice,omitempty"`
+	Temperature     *float64        `json:"temperature,omitempty"`
+	TopP            *float64        `json:"top_p,omitempty"`
+	MaxTokens       *int            `json:"max_tokens,omitempty"`
+	ReasoningEffort string          `json:"reasoning_effort,omitempty"`
+	User            string          `json:"user,omitempty"`
+	StreamOpts      *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options,omitempty"`
 }
@@ -765,6 +809,13 @@ type TraeMessage struct {
 	ToolCallID string            `json:"tool_call_id,omitempty"`
 }
 
+// TraeMetadata travels in the chat body. `use_prompt_cache_pool` is what buys
+// the shared prefix cache; without it every turn pays full prompt price.
+type TraeMetadata struct {
+	AgentType          string `json:"agent_type"`
+	UsePromptCachePool bool   `json:"use_prompt_cache_pool"`
+}
+
 type TraeChatRequest struct {
 	ConfigName     string          `json:"config_name"`
 	ConversationID string          `json:"conversation_id"`
@@ -773,6 +824,56 @@ type TraeChatRequest struct {
 	SessionID      string          `json:"session_id"`
 	Tools          json.RawMessage `json:"tools,omitempty"`
 	UserInput      string          `json:"user_input"`
+	// Metadata, ModeType and AccessType are what the official client sends:
+	// the chat agent on the enterprise seat (mode 0 / access 4).
+	Metadata   *TraeMetadata `json:"metadata,omitempty"`
+	ModeType   int           `json:"mode_type"`
+	AccessType int           `json:"access_type"`
+	// Reasoning effort (optional): the same spelling both first-party clients
+	// use - the top-level level plus the custom_model block that names the
+	// same model and level.
+	ReasoningEffortLevel string         `json:"reasoning_effort_level,omitempty"`
+	CustomModel          map[string]any `json:"custom_model,omitempty"`
+}
+
+// buildTraeRequest turns one OpenAI chat request into the Trae wire body: the
+// same field set the official client sends (metadata with the shared prompt
+// cache pool, the enterprise mode/access pair) plus the level mapping for
+// `reasoning_effort`.
+func buildTraeRequest(oai OAIRequest, model ModelInfo, sessionID string) (TraeChatRequest, error) {
+	effort := effortFor(model, oai.ReasoningEffort)
+	convID := conversationID(oai.User, model.ModelName, effort)
+	traeMsgs, err := convertMessages(oai.Messages, model.Multimodal)
+	if err != nil {
+		return TraeChatRequest{}, err
+	}
+	traeMsgs = repairToolHistory(traeMsgs)
+	tools, err := convertTools(oai.Tools)
+	if err != nil {
+		return TraeChatRequest{}, err
+	}
+	req := TraeChatRequest{
+		ConfigName:     model.ConfigName,
+		ConversationID: convID,
+		Messages:       traeMsgs,
+		ModelName:      model.ModelName,
+		SessionID:      sessionID,
+		Tools:          tools,
+		Metadata:       &TraeMetadata{AgentType: "chat", UsePromptCachePool: true},
+		ModeType:       0,
+		AccessType:     4,
+	}
+	if effort != "" {
+		req.ReasoningEffortLevel = effort
+		req.CustomModel = map[string]any{
+			"config_name":        model.ConfigName,
+			"model_name":         model.ModelName,
+			"is_preset":          true,
+			"use_remote_service": true,
+			"reasoning_effort":   effort,
+		}
+	}
+	return req, nil
 }
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
@@ -811,27 +912,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	// Build Trae request
 	sessionID := newUUID()
-	convID := oai.User
-	if convID == "" {
-		convID = newUUID()
-	}
-	traeMsgs, err := convertMessages(oai.Messages)
+	traeReq, err := buildTraeRequest(oai, model, sessionID)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error")
 		return
-	}
-	tools, err := convertTools(oai.Tools)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error")
-		return
-	}
-	traeReq := TraeChatRequest{
-		ConfigName:     model.ConfigName,
-		ConversationID: convID,
-		Messages:       traeMsgs,
-		ModelName:      model.ModelName,
-		SessionID:      sessionID,
-		Tools:          tools,
 	}
 	payload, _ := json.Marshal(traeReq)
 
@@ -896,10 +980,18 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 }
 
 // convertMessages: OpenAI messages -> Trae messages (content as part array).
-func convertMessages(msgs []OAIMessage) ([]TraeMessage, error) {
+// `allowImages` is false on a text-only model: upstream answers an image part
+// there with `1210 messages.content.type 参数非法` (wrapped as a fake rate
+// limit), so the image is replaced with a short note instead.
+func convertMessages(msgs []OAIMessage, allowImages bool) ([]TraeMessage, error) {
 	out := make([]TraeMessage, 0, len(msgs))
 	for _, m := range msgs {
-		tm := TraeMessage{Role: m.Role, ToolCallID: m.ToolCallID, ToolCalls: denormalizeToolCalls(m.ToolCalls)}
+		role := m.Role
+		if role == "developer" {
+			// Trae only knows system / user / assistant / tool.
+			role = "system"
+		}
+		tm := TraeMessage{Role: role, ToolCallID: m.ToolCallID, ToolCalls: denormalizeToolCalls(m.ToolCalls)}
 		if len(m.Content) == 0 || string(m.Content) == "null" {
 			tm.Content = []json.RawMessage{}
 			out = append(out, tm)
@@ -922,10 +1014,268 @@ func convertMessages(msgs []OAIMessage) ([]TraeMessage, error) {
 			part, _ := json.Marshal(map[string]string{"type": "text", "text": ""})
 			parts = []json.RawMessage{part}
 		}
+		if !allowImages {
+			for i, p := range parts {
+				var head struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal(p, &head) == nil && head.Type == "image_url" {
+					parts[i], _ = json.Marshal(map[string]string{"type": "text", "text": "[image omitted]"})
+				}
+			}
+		}
 		tm.Content = parts
 		out = append(out, tm)
 	}
 	return out, nil
+}
+
+// repairToolHistory makes the call/result pairing upstream insists on hold
+// (else code 4027 "tool_call_id is not found"):
+//   - a tool result with no matching call in the preceding assistant message
+//     is demoted to user text;
+//   - a call left unanswered is dropped from the assistant's tool_calls and
+//     noted in its text.
+func repairToolHistory(msgs []TraeMessage) []TraeMessage {
+	out := make([]TraeMessage, 0, len(msgs))
+	i := 0
+	for i < len(msgs) {
+		m := msgs[i]
+		if m.Role == "tool" {
+			out = append(out, demoteToolMessage(m))
+			i++
+			continue
+		}
+		if m.Role != "assistant" || len(m.ToolCalls) == 0 || string(m.ToolCalls) == "null" {
+			out = append(out, m)
+			i++
+			continue
+		}
+		var calls []map[string]any
+		if json.Unmarshal(m.ToolCalls, &calls) != nil || len(calls) == 0 {
+			out = append(out, m)
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(msgs) && msgs[end].Role == "tool" {
+			end++
+		}
+
+		callIDs := make([]string, 0, len(calls))
+		known := make(map[string]bool, len(calls))
+		for _, c := range calls {
+			if id, _ := c["id"].(string); id != "" {
+				callIDs = append(callIDs, id)
+				known[id] = true
+			}
+		}
+
+		answered := make(map[string]bool, len(callIDs))
+		var results, demoted []TraeMessage
+		for j := i + 1; j < end; j++ {
+			r := msgs[j]
+			id := r.ToolCallID
+			if id == "" {
+				for _, cand := range callIDs {
+					if !answered[cand] {
+						id = cand
+						r.ToolCallID = id
+						break
+					}
+				}
+			}
+			if id != "" && known[id] && !answered[id] {
+				answered[id] = true
+				results = append(results, r)
+				continue
+			}
+			demoted = append(demoted, demoteToolMessage(r))
+		}
+
+		kept := make([]map[string]any, 0, len(calls))
+		var notes []string
+		for _, c := range calls {
+			id, _ := c["id"].(string)
+			if id != "" && answered[id] {
+				kept = append(kept, c)
+				continue
+			}
+			name, args := toolCallNameArgs(c)
+			notes = append(notes, fmt.Sprintf("[called tool %s with %s]", name, args))
+		}
+		if len(notes) > 0 {
+			m.Content = appendTextPart(m.Content, strings.Join(notes, "\n"))
+			if len(kept) > 0 {
+				if b, err := json.Marshal(kept); err == nil {
+					m.ToolCalls = b
+				}
+			} else {
+				m.ToolCalls = nil
+			}
+		}
+		out = append(out, m)
+		out = append(out, results...)
+		out = append(out, demoted...)
+		i = end
+	}
+	// Upstream rejects a message with neither content nor a call.
+	for i := range out {
+		if len(out[i].Content) == 0 && (len(out[i].ToolCalls) == 0 || string(out[i].ToolCalls) == "null") {
+			out[i].Content = []json.RawMessage{json.RawMessage(`{"type":"text","text":""}`)}
+		}
+	}
+	return out
+}
+
+func demoteToolMessage(m TraeMessage) TraeMessage {
+	text := contentText(m.Content)
+	body := "[an earlier tool call returned nothing]"
+	if text != "" {
+		body = "[result of an earlier tool call]\n" + text
+	}
+	part, _ := json.Marshal(map[string]string{"type": "text", "text": body})
+	return TraeMessage{Role: "user", Content: []json.RawMessage{part}}
+}
+
+func contentText(parts []json.RawMessage) string {
+	var out []string
+	for _, p := range parts {
+		var t struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(p, &t) == nil && t.Type == "text" && t.Text != "" {
+			out = append(out, t.Text)
+		}
+	}
+	return strings.Join(out, "\n\n")
+}
+
+func appendTextPart(parts []json.RawMessage, text string) []json.RawMessage {
+	if text == "" {
+		return parts
+	}
+	if len(parts) > 0 {
+		var t struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(parts[len(parts)-1], &t) == nil && t.Type == "text" {
+			merged := t.Text
+			if merged != "" {
+				merged += "\n"
+			}
+			merged += text
+			b, _ := json.Marshal(map[string]string{"type": "text", "text": merged})
+			parts[len(parts)-1] = b
+			return parts
+		}
+	}
+	b, _ := json.Marshal(map[string]string{"type": "text", "text": text})
+	return append(parts, b)
+}
+
+func toolCallNameArgs(c map[string]any) (string, string) {
+	fn := c["function_call"]
+	if fn == nil {
+		fn = c["function"]
+	}
+	m, _ := fn.(map[string]any)
+	if m == nil {
+		return "", "{}"
+	}
+	name, _ := m["name"].(string)
+	args, _ := m["arguments"].(string)
+	if args == "" {
+		args = "{}"
+	}
+	return name, args
+}
+
+// normalizeToolSchema rewrites JSON Schema from draft-3 to draft-4 `required`.
+// Draft-3 marks a property required inside itself (`{"type":"string",
+// "required":true}`), while draft-4 moved it to an array on the parent. Some
+// models let the draft-3 form through, the strict ones answer `4027 ...
+// tools.N.function.parameters/properties/X/required: invalid JSON Schema` and
+// because tools are validated as a batch one offending property fails them all.
+// Idempotent: a schema already in draft-4 is returned unchanged.
+func normalizeToolSchema(v any) any {
+	switch x := v.(type) {
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = normalizeToolSchema(e)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x)+1)
+		for k, val := range x {
+			out[k] = val
+		}
+		var promoted []string
+		for _, mk := range []string{"properties", "patternProperties", "$defs", "definitions"} {
+			m, ok := out[mk].(map[string]any)
+			if !ok {
+				continue
+			}
+			next := make(map[string]any, len(m))
+			for name, child := range m {
+				if cm, ok := child.(map[string]any); ok {
+					if req, isBool := cm["required"].(bool); isBool {
+						rest := make(map[string]any, len(cm))
+						for k, v2 := range cm {
+							if k != "required" {
+								rest[k] = v2
+							}
+						}
+						if req && mk == "properties" {
+							promoted = append(promoted, name)
+						}
+						next[name] = normalizeToolSchema(rest)
+						continue
+					}
+				}
+				next[name] = normalizeToolSchema(child)
+			}
+			out[mk] = next
+		}
+		for _, k := range []string{"items", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames"} {
+			if val, ok := out[k]; ok {
+				out[k] = normalizeToolSchema(val)
+			}
+		}
+		for _, k := range []string{"anyOf", "oneOf", "allOf", "prefixItems"} {
+			if arr, ok := out[k].([]any); ok {
+				out[k] = normalizeToolSchema(arr)
+			}
+		}
+		if len(promoted) > 0 {
+			var req []string
+			if arr, ok := out["required"].([]any); ok {
+				for _, r := range arr {
+					if s, ok := r.(string); ok {
+						req = append(req, s)
+					}
+				}
+			}
+			seen := make(map[string]bool, len(req))
+			for _, r := range req {
+				seen[r] = true
+			}
+			for _, p := range promoted {
+				if !seen[p] {
+					req = append(req, p)
+					seen[p] = true
+				}
+			}
+			out["required"] = req
+		} else if _, ok := out["required"].(bool); ok {
+			delete(out, "required")
+		}
+		return out
+	}
+	return v
 }
 
 // convertTools: Trae requires function.parameters as a JSON *string*, while
@@ -955,7 +1305,16 @@ func convertTools(raw json.RawMessage) (json.RawMessage, error) {
 			if t.Function.Parameters[0] == '"' {
 				fn["parameters"] = json.RawMessage(t.Function.Parameters) // already a string
 			} else {
-				fn["parameters"] = string(t.Function.Parameters) // stringify object
+				var schema any
+				if json.Unmarshal(t.Function.Parameters, &schema) == nil {
+					if b, err := json.Marshal(normalizeToolSchema(schema)); err == nil {
+						fn["parameters"] = string(b)
+					} else {
+						fn["parameters"] = string(t.Function.Parameters)
+					}
+				} else {
+					fn["parameters"] = string(t.Function.Parameters) // stringify object
+				}
 			}
 		}
 		typ := t.Type
@@ -1024,6 +1383,78 @@ func normalizeToolCalls(raw json.RawMessage) json.RawMessage {
 		return raw
 	}
 	return out
+}
+
+// --- effort & conversation id ---
+
+var effortLadder = [][]string{
+	{"light", "low"},
+	{"medium"},
+	{"high"},
+	{"extra_high", "xhigh"},
+	{"max", "ultra"},
+}
+
+var effortRung = map[string]int{
+	"none": 0, "minimal": 0, "light": 0, "low": 0,
+	"medium":     1,
+	"high":       2,
+	"extra_high": 3, "xhigh": 3,
+	"max": 4, "ultra": 4,
+}
+
+// effortFor maps an OpenAI `reasoning_effort` name onto a level the model
+// offers (its catalog `reasoning_effort_config.options`). A level the model
+// does not offer is dropped - the upstream default wins - rather than rounded
+// to a nearby rung the user did not ask for.
+func effortFor(m ModelInfo, requested string) string {
+	req := strings.ToLower(strings.TrimSpace(requested))
+	if req == "" {
+		return ""
+	}
+	if len(m.Efforts) == 0 {
+		// No ladder in the catalog: pass a known name through as-is.
+		for _, rung := range effortLadder {
+			for _, name := range rung {
+				if name == req {
+					return name
+				}
+			}
+		}
+		return ""
+	}
+	for _, opt := range m.Efforts {
+		if opt == req {
+			return opt
+		}
+	}
+	rung, ok := effortRung[req]
+	if !ok {
+		return ""
+	}
+	for _, name := range effortLadder[rung] {
+		for _, opt := range m.Efforts {
+			if opt == name {
+				return opt
+			}
+		}
+	}
+	return ""
+}
+
+// conversationID derives the upstream conversation id. Upstream binds a
+// conversation to the model (and thinking level) it started on, so a stable
+// id per (user, model, effort) keeps prefix-cache state when they match and
+// cannot land on a stale one when the client switches model.
+func conversationID(user, modelName, effort string) string {
+	if user == "" {
+		return newUUID()
+	}
+	h := sha1.Sum([]byte("traeopenai\x00" + user + "\x00" + modelName + "\x00" + effort))
+	b := h[:16]
+	b[6] = (b[6] & 0x0f) | 0x50
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // --- SSE parsing ---
@@ -1147,9 +1578,71 @@ func (r *chatResult) setUpstreamError(data string) {
 		}
 	}
 	if r.errMsg == "" {
-		r.errMsg = truncate(data, 300) // keep the raw payload as a last resort
+		// Trae sends these as an empty payload ({"code":4222,"error":"","message":""}),
+		// so the code is the only signal. Translate the ones we know instead of
+		// handing the caller a blank message - that is what made a plain "quota
+		// exhausted" look like a protocol failure.
+		if hint := traeErrorHint(r.errCode); hint != "" {
+			r.errMsg = hint
+		} else {
+			r.errMsg = truncate(data, 300) // keep the raw payload as a last resort
+		}
 	}
 	log.Printf("[sse] upstream error code=%d msg=%s", r.errCode, truncate(r.errMsg, 300))
+}
+
+// traeErrorHint turns the upstream error codes Trae actually uses into the same
+// operator-facing sentences the official client shows. The wording is taken from
+// traecli 0.219.0 (and the pre-0.2xx Go build's mapCustomModelQuotaErrorToMessage).
+// An empty result means "no known phrasing", and the caller falls back to the raw
+// payload.
+func traeErrorHint(code int) string {
+	switch code {
+	case 4023:
+		return "the backend does not know this model name: it may have been retired, or the model catalog and X-IDE-Version-Code are from different generations (compare /v1/models)"
+	case 4027:
+		return "the backend rejected the tool call/result pairing (a tool_call_id it did not record, or an invalid tool JSON Schema)"
+	case 4120:
+		return "this TRAE CLI version does not support the request; update the client version code (TRAE_IDE_VERSION_CODE) and retry"
+	case 4200:
+		return "your account has no active paid entitlement. Please contact your administrator."
+	case 4214:
+		return "account does not exist"
+	case 4215:
+		return "enterprise subscription expired. Please contact your administrator."
+	case 4216:
+		return "session expired. Please log in again"
+	case 4220:
+		return "model usage exhausted. Please check usage or contact administrator."
+	case 4221:
+		return "model usage has reached enterprise quota limit. Please check usage or contact administrator."
+	case 4222:
+		return "model usage has reached personal quota limit. Please check usage or contact administrator."
+	case 4223:
+		return "this model usage has reached enterprise quota limit. Please check usage or contact administrator."
+	case 4224:
+		return "this model usage has reached personal quota limit. Please check usage or contact administrator."
+	case 4227:
+		return "usage for this model has reached department quota limit. Please review your usage or contact your administrator."
+	case 4240:
+		return "this model supports usage on a pay-as-you-go basis only. Please contact the administrator to enable pay-as-you-go billing."
+	case 4245:
+		return "your account is a Work-only account and does not support TRAE IDE, plugins, or CLI. Please contact your administrator if you need access."
+	case 4246:
+		return "pay-as-you-go billing is not enabled for your organization. Contact your administrator to enable it, then try again."
+	}
+	return ""
+}
+
+// isQuotaError reports whether the upstream code means "this account/model is out
+// of budget" rather than a malformed request. Callers use it to pick a status
+// that clients understand (429 instead of a blanket 502).
+func isQuotaError(code int) bool {
+	switch code {
+	case 4200, 4220, 4221, 4222, 4223, 4224, 4227, 4240, 4245, 4246:
+		return true
+	}
+	return false
 }
 
 // debugSSE logs every upstream SSE event and payload; enable with
@@ -1233,6 +1726,18 @@ func openAIUsage(u *usageEvent) map[string]any {
 	return out
 }
 
+// writeUpstreamRefusal reports an upstream refusal before any content went out.
+// Quota failures become 429 + insufficient_quota (what OpenAI clients and
+// gateways know how to display), everything else stays a 502 upstream_error.
+func writeUpstreamRefusal(w http.ResponseWriter, res chatResult, modelName string) {
+	status, typ := http.StatusBadGateway, "upstream_error"
+	if isQuotaError(res.errCode) {
+		status, typ = http.StatusTooManyRequests, "insufficient_quota"
+	}
+	log.Printf("[chat] ERROR: %s (model=%s)", res.upstreamErr(), modelName)
+	writeOpenAIError(w, status, res.upstreamErr(), typ)
+}
+
 // consumeUpstream reads one upstream SSE stream into res. When the backend
 // refuses our client version before producing any output, it retries once with
 // clientVersionFallback. The retry is safe because neither serve path has
@@ -1274,8 +1779,7 @@ func (s *Server) collectSSE(w http.ResponseWriter, resp *http.Response, open fun
 		// Nothing usable came back, but the upstream said why: surface the real
 		// reason instead of an empty completion the client renders as a
 		// contentless truncation.
-		log.Printf("[chat] ERROR: %s (model=%s)", res.upstreamErr(), model.ConfigName)
-		writeOpenAIError(w, http.StatusBadGateway, res.upstreamErr(), "upstream_error")
+		writeUpstreamRefusal(w, res, model.ConfigName)
 		return
 	}
 	if !res.sawDone {
@@ -1380,8 +1884,7 @@ func (s *Server) streamSSE(w http.ResponseWriter, resp *http.Response, open func
 			writeOpenAIError(w, http.StatusBadGateway, "stream read error: "+err.Error(), "server_error")
 			return
 		case res.empty() && res.errMsg != "":
-			log.Printf("[chat] ERROR: %s (model=%s)", res.upstreamErr(), model.ConfigName)
-			writeOpenAIError(w, http.StatusBadGateway, res.upstreamErr(), "upstream_error")
+			writeUpstreamRefusal(w, res, model.ConfigName)
 			return
 		default:
 			roleChunk() // legitimate empty completion: upstream sent done, no output
@@ -1468,7 +1971,7 @@ func main() {
 	cancel()
 	registry.StartRefetchLoop()
 
-	srv := &Server{cfg: cfg, tm: tm, registry: registry}
+	srv := &Server{cfg: cfg, tm: tm, registry: registry, quota: NewQuotaService(cfg.Host, tm)}
 	httpSrv := &http.Server{Addr: cfg.Listen, Handler: srv.routes()}
 
 	go func() {
