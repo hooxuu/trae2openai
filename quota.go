@@ -581,7 +581,7 @@ func (c *tobConsole) read(ctx context.Context) (*quotaSnapshot, error) {
 			q, u, err = try()
 		}
 		if err != nil {
-			return nil, fmt.Errorf("tob console: %w", err)
+			return nil, fmt.Errorf("tob console (check TRAE_CONSOLE_EMAIL / TRAE_CONSOLE_PASSWORD): %w", err)
 		}
 	}
 
@@ -1090,5 +1090,64 @@ func billingCreditGrantsJSON(snap *quotaSnapshot) map[string]any {
 		"currency":        snap.Currency,
 		"grants":          map[string]any{"object": "list", "data": grants},
 		"trae":            snap.detail(),
+	}
+}
+
+// handleUsageToken is the new-api (one-api) /api/usage/token shape:
+// {"code":true,"data":{"total_available":…}}. Gateways like magpie probe it
+// automatically for a relay added by hand (their "自动检测"), and it is also
+// what the "Balance URL" field expects when a relay's own query is set by
+// hand. The numbers are new-api's units (500000 per currency unit), which is
+// exactly what the default balance path divides by:
+//
+//	$data.total_available / 500000
+func (s *Server) handleUsageToken(w http.ResponseWriter, r *http.Request) {
+	snap, err := s.quotaForRequest(r)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadGateway, "quota unavailable: "+err.Error(), "upstream_error")
+		return
+	}
+	out := billingUsageTokenJSON(snap)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(out)
+}
+
+const newAPIUnit = 500000 // new-api's quota per $1 / one currency unit
+
+func billingUsageTokenJSON(snap *quotaSnapshot) map[string]any {
+	const scale = newAPIUnit
+	limit, used, remaining := 0.0, snap.Used, 0.0
+	if snap.Limit != nil {
+		limit = *snap.Limit
+	}
+	if snap.Remaining != nil {
+		remaining = *snap.Remaining
+	}
+	var expiresAt int64
+	for _, p := range snap.Packs {
+		if p.EndsAt != nil && (expiresAt == 0 || *p.EndsAt < expiresAt) {
+			expiresAt = *p.EndsAt
+		}
+	}
+	unlimited := snap.Unlimited
+	if unlimited {
+		// A quota of no limit has no number to put here; report the flag and
+		// leave total_available 0 rather than inventing an amount.
+		limit, used, remaining = 0, 0, 0
+	}
+	return map[string]any{
+		"code":    true,
+		"message": "ok",
+		"data": map[string]any{
+			"object":               "token_usage",
+			"name":                 "trae",
+			"total_granted":        math.Round(limit * scale),
+			"total_used":           math.Round(used * scale),
+			"total_available":      math.Round(remaining * scale),
+			"unlimited_quota":      unlimited,
+			"expires_at":           expiresAt,
+			"model_limits":         map[string]any{},
+			"model_limits_enabled": false,
+		},
 	}
 }

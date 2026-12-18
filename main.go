@@ -697,6 +697,13 @@ func (s *Server) routes() http.Handler {
 	for _, p := range []string{"/v1/dashboard/billing/credit_grants", "/dashboard/billing/credit_grants"} {
 		mux.HandleFunc("GET "+p, s.handleBillingCreditGrants)
 	}
+	// new-api (one-api) compatibility: gateways like magpie probe
+	// /api/usage/token by themselves to find a relay's balance (their
+	// "自动检测").
+	for _, p := range []string{"/api/usage/token", "/v1/api/usage/token"} {
+		mux.HandleFunc("GET "+p, s.handleUsageToken)
+		mux.HandleFunc("POST "+p, s.handleUsageToken)
+	}
 	// healthz stays public (no auth) for container/load-balancer probes.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))

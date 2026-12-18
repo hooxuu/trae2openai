@@ -408,3 +408,20 @@ func TestConvertMessagesOmitImagesOnTextOnlyModel(t *testing.T) {
 		t.Errorf("image dropped on multimodal model: %s", string(out2[0].Content[1]))
 	}
 }
+
+func TestBillingUsageTokenJSON(t *testing.T) {
+	snap := parseTobQuota(mustObj(t, tobQuotaSample), mustObj(t, tobUsageSample), time.Unix(1796000000, 0))
+	out := billingUsageTokenJSON(snap)
+	if out["code"] != true {
+		t.Errorf("code = %v", out["code"])
+	}
+	data, _ := out["data"].(map[string]any)
+	avail, _ := data["total_available"].(float64)
+	// 700 - 29.53149392 = 670.46850608 currency units, times 500000 new-api units
+	if math.Abs(avail/500000-670.47) > 0.02 {
+		t.Errorf("total_available/500000 = %v", avail/500000)
+	}
+	if data["unlimited_quota"] != false {
+		t.Errorf("unlimited_quota = %v", data["unlimited_quota"])
+	}
+}
