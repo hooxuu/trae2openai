@@ -684,6 +684,19 @@ func parseTobQuota(quotaBody, usageBody map[string]any, now time.Time) *quotaSna
 	}
 	seatLimit, seatOk := jNumAt(quota, "seat_pool_currency_quota", "seatPoolCurrencyQuota")
 	paygoLimit, paygoOk := jNumAt(quota, "paygo_currency_quota", "paygoCurrencyQuota")
+	// The console writes a 9999999999 placeholder into a side that was never
+	// granted (measured: paygo_currency_quota=9999999999 when pay-as-you-go
+	// isn't enabled). Taken as a real quota it dwarfs the seat allowance and
+	// the balance reads ~1e10. Treat anything of that size as "not set".
+	const tobNotSetQuota = 1e9
+	if seatOk && seatLimit >= tobNotSetQuota {
+		log.Printf("[quota] seat_pool_currency_quota=%v looks like the console not-set sentinel; ignoring", seatLimit)
+		seatOk = false
+	}
+	if paygoOk && paygoLimit >= tobNotSetQuota {
+		log.Printf("[quota] paygo_currency_quota=%v looks like the console not-set sentinel; ignoring", paygoLimit)
+		paygoOk = false
+	}
 	addPack("席位额度", seatLimit, seatOk, seatUsed)
 	addPack("超额（按量）", paygoLimit, paygoOk, paygoUsed)
 

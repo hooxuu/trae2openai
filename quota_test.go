@@ -425,3 +425,26 @@ func TestBillingUsageTokenJSON(t *testing.T) {
 		t.Errorf("unlimited_quota = %v", data["unlimited_quota"])
 	}
 }
+
+func TestParseTobQuotaIgnoresNotSetSentinel(t *testing.T) {
+	// The console returns paygo_currency_quota=9999999999 when pay-as-you-go
+	// was never granted; it must not be taken as a real 10-billion quota.
+	body := mustObj(t, `{"user_model_quota":{"seat_pool_currency_quota":200,"paygo_currency_quota":9999999999}}`)
+	snap := parseTobQuota(body, mustObj(t, tobUsageSample), time.Unix(1796000000, 0))
+	if len(snap.Packs) != 1 || snap.Packs[0].Name != "席位额度" {
+		t.Fatalf("packs = %+v", snap.Packs)
+	}
+	if snap.Limit == nil || math.Abs(*snap.Limit-200) > 1e-6 {
+		t.Errorf("limit = %v (want 200)", snap.Limit)
+	}
+	if snap.Remaining == nil || math.Abs(*snap.Remaining-170.4685) > 0.02 {
+		t.Errorf("remaining = %v (want ~170.47)", snap.Remaining)
+	}
+	// /api/usage/token then reports that remaining, not ~1e10
+	out := billingUsageTokenJSON(snap)
+	data, _ := out["data"].(map[string]any)
+	avail, _ := data["total_available"].(float64)
+	if got := avail / 500000; math.Abs(got-170.47) > 0.02 {
+		t.Errorf("total_available/500000 = %v, want ~170.47", got)
+	}
+}
